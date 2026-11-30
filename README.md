@@ -21,3 +21,12 @@ Set OLLAMA_MODEL to the exact installed model name. To enable alerts, fill in TE
 Start with run_cycle() in ai_monitor.py. market.py discovers and ranks pairs. analysis.py constructs the model request and validates the response. review_candidates() checks the stance, score and supporting reasons before notifications.py sends an alert. storage.py writes reviews as JSON Lines for later inspection.
 
 The ranking and model scores are research heuristics. Market data availability and the installed model affect the results.
+
+## Verify the scanner
+
+Run `.\.venv\Scripts\python.exe -m unittest -v` from the repository root.
+The tests use simulated HTTP responses and temporary records. They cover token
+identity, model output validation, usage limits, partial failures, and Telegram
+alerts. A rate-limit test checks that HTTP 429 pauses further requests to that
+provider until its Retry-After deadline. Without a usable header the cooldown
+is 60 seconds. The scanner resumes requests on a subsequent check.

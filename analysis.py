@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import time
 
 
 SYSTEM_PROMPT = """You are a cautious crypto research assistant, not a financial adviser.
@@ -143,7 +142,7 @@ def call_agent(client, provider, candidates):
                         "type": "string",
                         "enum": ["bullish_watch", "neutral", "bearish", "insufficient_data"]
                     },
-                    "confidence": {"type": "integer"},
+                    "confidence": {"type": "integer", "minimum": 0, "maximum": 100},
                     "reasons_for": {"type": "array", "items": {"type": "string"}},
                     "reasons_against": {"type": "array", "items": {"type": "string"}},
                     "risk_flags": {"type": "array", "items": {"type": "string"}},
@@ -196,57 +195,26 @@ def call_agent(client, provider, candidates):
     }
 
     response = client.post(
-        "http://localhost:11434/api/chat",
+        provider.get("chat_url", "http://localhost:11434/api/chat"),
         json=payload,
         timeout=300,
     )
     response.raise_for_status()
     response_data = response.json()
-    message = response_data.get("message") or {}
-    content = message.get("content")
-    finish_reason = response_data.get("done_reason")
-    print(
-        f"DEBUG Ollama response: finish_reason={finish_reason!r}, "
-        f"content_type={type(content).__name__}, "
-        f"content_length={len(content) if isinstance(content, str) else 'N/A'}"
-    )
+    if not isinstance(response_data, dict) or not isinstance(response_data.get("message"), dict):
+        raise ValueError("Ollama response is missing its message object.")
+    if response_data.get("done") is False or response_data.get("done_reason") == "length":
+        raise ValueError("Ollama returned an incomplete response.")
+    content = response_data["message"].get("content")
 
     try:
         parsed = json.loads(content)
     except (json.JSONDecodeError, TypeError) as exc:
-        preview = repr(content)[:600] if isinstance(content, str) else repr(content)[:600]
-        raise ValueError(
-            f"Ollama returned invalid JSON ({exc}). "
-            f"Response preview: {preview}. No results from this response will be used."
-        ) from exc
+        raise ValueError(f"Ollama returned invalid JSON ({exc}).") from exc
 
-    if isinstance(parsed, dict):
-        if "results" in parsed:
-            parsed = parsed["results"]
-        elif "candidates" in parsed:
-            parsed = parsed["candidates"]
-        else:
-            print(
-                "DEBUG JSON structure: "
-                f"top-level keys={list(parsed.keys())!r}; "
-                "no recognized results list."
-            )
-            parsed = None
-
-    if not isinstance(parsed, list):
-        if isinstance(parsed, dict):
-            keys = list(parsed.keys())
-            details = f"top-level JSON object keys: {keys!r}"
-        else:
-            details = f"parsed JSON type: {type(parsed).__name__}"
-        raise ValueError(
-            "AI response must contain a JSON results array; " + details
-        )
-
-    if parsed and isinstance(parsed[0], dict):
-        print("DEBUG first result keys:", sorted(parsed[0].keys()))
-    if not all(isinstance(item, dict) for item in parsed):
-        raise ValueError("AI results contain an invalid item; rejecting the response.")
+    if not isinstance(parsed, dict) or set(parsed) != {"results"} or not isinstance(parsed["results"], list):
+        raise ValueError("AI response must be an object containing a results array.")
+    parsed = parsed["results"]
 
     # Strictly validate every result before using any model output.
     candidate_by_id = {
@@ -271,6 +239,8 @@ def call_agent(client, provider, candidates):
         missing = sorted(required_fields - set(item.keys()))
         if missing:
             raise ValueError("AI result is missing required fields: " + ", ".join(missing) + "; rejecting the entire response.")
+        if set(item) != required_fields:
+            raise ValueError("AI result contains unexpected fields.")
 
         candidate_id = item.get("candidate_id")
         if not isinstance(candidate_id, str) or candidate_id not in expected:
@@ -291,14 +261,14 @@ def call_agent(client, provider, candidates):
 
         if not isinstance(item["summary"], str) or not item["summary"].strip():
             raise ValueError("AI result has an invalid summary.")
-        if item["stance"] not in allowed_stances:
+        if not isinstance(item["stance"], str) or item["stance"] not in allowed_stances:
             raise ValueError("AI result has an invalid stance.")
         if type(item["confidence"]) is not int or not 0 <= item["confidence"] <= 100:
             raise ValueError("AI result has a missing or invalid confidence score.")
 
         for field in ("reasons_for", "reasons_against", "risk_flags", "missing_checks"):
             if not isinstance(item[field], list) or not all(
-                isinstance(value, str) for value in item[field]
+                isinstance(value, str) and value.strip() for value in item[field]
             ):
                 raise ValueError(f"AI result has an invalid {field} list.")
 

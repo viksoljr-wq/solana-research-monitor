@@ -6,11 +6,16 @@ from datetime import datetime, timezone
 import httpx
 from rich.table import Table
 from rich.panel import Panel
+from rich.text import Text
 from settings import (console, INTERVAL, MAX_CANDIDATES, ALERT_CONFIDENCE, DB_PATH, MAX_API_CALLS_PER_DAY, MAX_SCANS_PER_DAY, PROVIDERS)
-from market import (discover_candidates)
-from storage import (read_usage, write_usage, limit_reached, append_record)
-from analysis import (call_agent)
-from notifications import (deliver_alerts)
+from market import discover_candidates
+from storage import reserve_usage, limit_reached, append_record
+from analysis import call_agent
+from notifications import deliver_alerts
+
+
+class AnalysisFailure(RuntimeError):
+    pass
 
 
 def review_candidates(candidates, results):
@@ -19,17 +24,18 @@ def review_candidates(candidates, results):
         for r in results if isinstance(r, dict)
     }
 
-    table = Table(title="Ollama research review ? not a price prediction")
+    table = Table(title="Ollama research review")
     for col in ["Token", "Ollama stance", "Evidence score", "Alert"]:
         table.add_column(col, overflow="fold")
 
     alerts = []
     for token in candidates:
         address = token["token_address"]
+        label = Text(f'{token.get("symbol") or "Unknown"} ({address[:8]}...)')
         result = by_address.get(address)
 
         if not result:
-            table.add_row(f'{token.get("symbol")} ({address[:8]}...)',
+            table.add_row(label,
                           "missing result", "N/A", "No alert")
             continue
 
@@ -65,7 +71,7 @@ def review_candidates(candidates, results):
         )
 
         table.add_row(
-            f'{token.get("symbol")} ({address[:8]}...)',
+            label,
             stance,
             f"{confidence}/100",
             "RESEARCH ALERT" if should_alert else "No alert",
@@ -82,7 +88,7 @@ def review_candidates(candidates, results):
 
         if should_alert:
             message = (
-                "SOLANA RESEARCH ALERT ? NOT A BUY SIGNAL\n"
+                "SOLANA RESEARCH ALERT\n"
                 f'{token.get("symbol")} / {token.get("name")}\n'
                 f'Address: {token.get("token_address")}\n'
                 f'Price snapshot: ${token.get("price_usd")}\n'
@@ -113,56 +119,58 @@ def review_candidates(candidates, results):
 
 
 def run_cycle():
-    usage = read_usage()
-    if limit_reached(usage):
+    reserved, usage = reserve_usage("scans")
+    if not reserved:
         console.print(
             f"[yellow]Daily local limit reached (UTC): {usage['api_calls']}/{MAX_API_CALLS_PER_DAY} API calls, "
             f"{usage['scans']}/{MAX_SCANS_PER_DAY} scans. Monitor will stop.[/yellow]"
         )
         return False
 
-    # Local Ollama requires no cloud API key.
-
-    with httpx.Client(timeout=300, headers={"User-Agent": "SolanaAIResearch/0.1"}) as client:
+    with httpx.Client(timeout=20, headers={"User-Agent": "SolanaAIResearch/0.1"}) as client:
         try:
             candidates = discover_candidates(client)
         except Exception as e:
-            console.print(f"[red]Market data collection failed:[/red] {e}")
-            return True
+            console.print(f"Market data collection failed: {e}", style="red", markup=False)
+            return continue_after_cycle(usage)
 
         if not candidates:
             console.print("No candidates passed the liquidity/volume filters this cycle.")
-            return True
-
-        usage["scans"] += 1
-        write_usage(usage)
-
-        if usage["api_calls"] >= MAX_API_CALLS_PER_DAY:
-            console.print("[yellow]Daily API-call cap reached. No AI call will be made.[/yellow]")
-            return False
-
+            return continue_after_cycle(usage)
 
         console.print(
-            f"Sending {len(candidates)} candidate(s) to local Ollama "
+            f"Found {len(candidates)} candidate(s) for local Ollama "
             f"(today: {usage['api_calls']}/{MAX_API_CALLS_PER_DAY} API calls, "
             f"{usage['scans']}/{MAX_SCANS_PER_DAY} scans; UTC)"
         )
 
-        try:
-            results = []
-            for single in candidates:
-                if usage["api_calls"] >= MAX_API_CALLS_PER_DAY:
-                    break
-                usage["api_calls"] += 1
-                write_usage(usage)
-                results.extend(call_agent(client, PROVIDERS[0], [single]))
-        except Exception as e:
-            console.print(f"[red]Ollama analysis failed:[/red] {e}")
-            console.print("[yellow]Stopping after AI failure to avoid repeated requests. Fix the issue and restart manually.[/yellow]")
-            return False
+        review_count = 0
+        any_alerts = False
+        for candidate in candidates:
+            reserved, usage = reserve_usage("api_calls")
+            if not reserved:
+                break
+            try:
+                results = call_agent(client, PROVIDERS[0], [candidate])
+            except Exception as e:
+                raise AnalysisFailure(f"Ollama analysis failed: {e}") from e
+            alerts = review_candidates([candidate], results)
+            review_count += 1
+            if alerts:
+                any_alerts = True
+                deliver_alerts(alerts)
 
-    deliver_alerts(review_candidates(candidates, results))
-    console.print(f"Saved records to {DB_PATH}")
+    if review_count:
+        console.print(f"Saved {review_count} review(s) to {DB_PATH}", markup=False)
+        if not any_alerts:
+            console.print("No Ollama research alerts this cycle.")
+    return continue_after_cycle(usage)
+
+
+def continue_after_cycle(usage):
+    if limit_reached(usage):
+        console.print("Daily local limit reached. Monitor stopped.")
+        return False
     return True
 
 
@@ -175,20 +183,19 @@ def main():
     ))
     console.print(f"Interval: {INTERVAL}s | Max candidates: {MAX_CANDIDATES} | Alert threshold: {ALERT_CONFIDENCE}/100")
     console.print(f"Local daily caps (UTC): {MAX_API_CALLS_PER_DAY} AI API calls and {MAX_SCANS_PER_DAY} scans. These are local caps, not provider account-balance checks.")
-    while True:
-        started = time.time()
-        keep_running = run_cycle()
-        if keep_running is False:
-            console.print("Monitor stopped after a cycle failure. Review the error above, fix it, and restart manually.")
-            break
-        elapsed = time.time() - started
-        sleep_for = max(30, INTERVAL - elapsed)
-        console.print(f"Next cycle in {int(sleep_for)} seconds. Press Ctrl+C to stop.")
-        try:
+    try:
+        while True:
+            started = time.monotonic()
+            if not run_cycle():
+                break
+            elapsed = time.monotonic() - started
+            sleep_for = max(30, INTERVAL - elapsed)
+            console.print(f"Next cycle in {int(sleep_for)} seconds. Press Ctrl+C to stop.")
             time.sleep(sleep_for)
-        except KeyboardInterrupt:
-            console.print("Stopped.")
-            break
+    except KeyboardInterrupt:
+        console.print("Stopped.")
+    except (AnalysisFailure, OSError, ValueError) as exc:
+        raise SystemExit(f"Monitor stopped: {exc}") from exc
 
 
 if __name__ == "__main__":
