@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from datetime import datetime, timezone
 import httpx
@@ -158,7 +159,7 @@ def run_cycle():
             review_count += 1
             if alerts:
                 any_alerts = True
-                deliver_alerts(alerts)
+                deliver_alerts(alerts, token_address=candidate["token_address"])
 
     if review_count:
         console.print(f"Saved {review_count} review(s) to {DB_PATH}", markup=False)
@@ -194,7 +195,7 @@ def main():
             time.sleep(sleep_for)
     except KeyboardInterrupt:
         console.print("Stopped.")
-    except (AnalysisFailure, OSError, ValueError) as exc:
+    except (AnalysisFailure, OSError, ValueError, sqlite3.Error) as exc:
         raise SystemExit(f"Monitor stopped: {exc}") from exc
 
 

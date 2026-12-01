@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -36,6 +37,9 @@ class MonitorTests(unittest.TestCase):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.usage = directory / "usage.json"
         self.records = directory / "reviews.jsonl"
+        self.notification_db = directory / "notifications.sqlite3"
+        self.enterContext(patch.object(notifications, "NOTIFICATION_DB_PATH", self.notification_db))
+        self.enterContext(patch.object(notifications, "ALERT_COOLDOWN_SECONDS", 60))
         self.enterContext(patch.object(storage, "USAGE_PATH", self.usage))
         self.enterContext(patch.object(storage, "DB_PATH", self.records))
         self.enterContext(patch.object(ai_monitor, "DB_PATH", self.records))
@@ -44,6 +48,57 @@ class MonitorTests(unittest.TestCase):
         self.console = Console(file=io.StringIO())
         self.enterContext(patch.object(ai_monitor, "console", self.console))
         self.enterContext(patch.object(notifications, "console", self.console))
+
+    def test_cooldown_persists_and_expires_at_boundary(self):
+        with patch.object(notifications, "send_telegram", return_value=True) as send, patch.object(
+            notifications.time, "time", return_value=1000
+        ) as clock:
+            self.assertTrue(notifications.send_with_cooldown("first review", "A"))
+            # Every call opens a fresh database connection, as after restarting.
+            clock.return_value = 1059
+            self.assertFalse(notifications.send_with_cooldown("changed review", "A"))
+            self.assertTrue(notifications.send_with_cooldown("other token", "B"))
+            clock.return_value = 1060
+            self.assertTrue(notifications.send_with_cooldown("new review", "A"))
+        self.assertEqual(send.call_count, 3)
+
+    def test_failed_or_unconfigured_delivery_can_retry(self):
+        with patch.object(notifications, "send_telegram", side_effect=[
+            httpx.ConnectError("unavailable"), False, True, True
+        ]) as send:
+            notifications.deliver_alerts(["review"], token_address="A")
+            notifications.deliver_alerts(["review"], token_address="A")
+            notifications.deliver_alerts(["review"], token_address="A")
+            notifications.deliver_alerts(["review"], token_address="A")
+        self.assertEqual(send.call_count, 3)
+
+    def test_concurrent_deliveries_only_send_once(self):
+        with patch.object(notifications, "send_telegram", return_value=True) as send:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(
+                    lambda _: notifications.send_with_cooldown("review", "A"), range(4)
+                ))
+        self.assertEqual(sum(results), 1)
+        send.assert_called_once()
+
+    def test_corrupt_cooldown_database_prevents_delivery(self):
+        self.notification_db.write_text("invalid database")
+        with patch.object(notifications, "send_telegram") as send:
+            with self.assertRaises(sqlite3.DatabaseError):
+                notifications.deliver_alerts(["review"], token_address="A")
+        send.assert_not_called()
+        self.assertEqual(self.notification_db.read_text(), "invalid database")
+
+    def test_repeated_cycles_save_reviews_but_suppress_telegram(self):
+        candidate = dict(token_address="A", symbol="A", liquidity_usd=15000, volume_24h_usd=5000)
+        result = dict(token_address="A", stance="bullish_watch", confidence=100, reasons_for=["Evidence"])
+        with patch.object(ai_monitor, "discover_candidates", return_value=[candidate]), patch.object(
+            ai_monitor, "call_agent", return_value=[result]
+        ), patch.object(notifications, "send_telegram", return_value=True) as send:
+            self.assertTrue(ai_monitor.run_cycle())
+            self.assertTrue(ai_monitor.run_cycle())
+        send.assert_called_once()
+        self.assertEqual(len(self.records.read_text().splitlines()), 2)
 
     def test_final_scan_can_finish_and_partial_review_survives_model_failure(self):
         candidates = [

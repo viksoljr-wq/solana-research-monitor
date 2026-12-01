@@ -9,3 +9,4 @@ __pycache__/
 ai_usage.json
 ai_usage.lock
 ai_alerts.jsonl
+notification_state.sqlite3*

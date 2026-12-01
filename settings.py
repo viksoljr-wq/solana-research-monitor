@@ -28,6 +28,8 @@ MIN_VOLUME_24H_USD = positive_threshold("MIN_VOLUME_24H_USD", "5000")
 ALERT_CONFIDENCE = max(50, min(95, int(os.getenv("ALERT_CONFIDENCE", "75"))))
 DB_PATH = ROOT / "ai_alerts.jsonl"
 USAGE_PATH = ROOT / "ai_usage.json"
+NOTIFICATION_DB_PATH = ROOT / "notification_state.sqlite3"
+ALERT_COOLDOWN_SECONDS = positive_threshold("ALERT_COOLDOWN_SECONDS", "3600")
 MAX_API_CALLS_PER_DAY = max(0, int(os.getenv("MAX_API_CALLS_PER_DAY", "1000000")))
 MAX_SCANS_PER_DAY = max(0, int(os.getenv("MAX_SCANS_PER_DAY", "1000000")))
 

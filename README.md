@@ -22,6 +22,23 @@ Start with run_cycle() in ai_monitor.py. market.py discovers and ranks pairs. an
 
 The ranking and model scores are research heuristics. Market data availability and the installed model affect the results.
 
+## Telegram cooldown
+
+Each token has a one-hour notification cooldown by default. Configure a positive
+duration with `ALERT_COOLDOWN_SECONDS` in your `.env`. Reviews continue to be
+saved and displayed during the cooldown.
+
+The scanner stores the last successful Telegram delivery time per token in
+`notification_state.sqlite3`, using UTC epoch seconds. The cooldown survives
+restarts. Failed deliveries and missing Telegram configuration do not start a
+cooldown. Separate scanner processes using the same database serialize their
+notification attempts.
+
+Telegram delivery and the local database update cannot be committed together.
+A crash after delivery, an ambiguous network timeout, or a failure partway
+through a multi-part message can cause a repeat on a later scan. An unreadable
+notification database stops notification processing with an error.
+
 ## Verify the scanner
 
 Run `.\.venv\Scripts\python.exe -m unittest -v` from the repository root.
